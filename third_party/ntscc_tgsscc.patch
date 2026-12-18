@@ -1,0 +1,543 @@
+diff --git a/config.py b/config.py
+index ae03725..cef6a31 100644
+--- a/config.py
++++ b/config.py
+@@ -1,12 +1,15 @@
++import os
+ import torch
+ import datetime
+ import torch.nn as nn
+ 
++_DIV2K_DIR = os.environ.get('NTSCC_TRAIN_DIR', os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', '..', '..', 'data', 'DIV2K_train_HR'))
++
+ 
+ class config:
+ 
+-    train_data_dir = ['path to DIV2K_train_HR or OpenImages']
+-    test_data_dir = ['Path to kodak']
++    train_data_dir = [_DIV2K_DIR]
++    test_data_dir  = [_DIV2K_DIR]
+     batch_size = 10
+     num_workers = 8
+ 
+diff --git a/finetune_snr.py b/finetune_snr.py
+new file mode 100644
+index 0000000..8e3bd2e
+--- /dev/null
++++ b/finetune_snr.py
+@@ -0,0 +1,155 @@
++"""Fine-tunes the NTSCC w/o z model of PSNR_10dB_without_z for another channel SNR.
++
++Input: --quality, --snr, --epochs, DIV2K training images.
++Output: implementation/jscc/checkpoints/PSNR_{snr}dB_without_z/ntscc_hyperprior_quality_{quality}_psnr.pth
++"""
++
++import os
++import sys
++import math
++import argparse
++import time
++
++import numpy as np
++import torch
++import torch.optim as optim
++
++from net.NTSCC_Hyperior import NTSCC_Hyperprior
++from data.datasets import get_loader
++from utils import AverageMeter
++from config import config
++
++_HERE      = os.path.dirname(os.path.abspath(__file__))
++_CKPT_BASE = os.environ.get("NTSCC_CKPT_DIR") or os.path.join(_HERE, "..", "checkpoints")
++_SRC_DIR   = os.path.join(_CKPT_BASE, "PSNR_10dB_without_z")
++
++
++def parse_args():
++    p = argparse.ArgumentParser(description="SNR-specific NTSCC fine-tuning (no side info).")
++    p.add_argument("--quality",      type=int,   default=1, choices=[1, 2, 3, 4],
++                   help="Quality level of the source checkpoint (default: 1).")
++    p.add_argument("--snr",          type=float, default=0.0,
++                   help="Target channel SNR in dB (default: 0.0).")
++    p.add_argument("--epochs",       type=int,   default=500,
++                   help="Max epochs (default: 500). Ctrl+C stops early.")
++    p.add_argument("--batch-size",   type=int,   default=10)
++    p.add_argument("--lr",           type=float, default=1e-4)
++    p.add_argument("--aux-lr",       type=float, default=1e-3)
++    p.add_argument("--train-lambda", type=int,   default=256,
++                   help="Rate-distortion Lagrange multiplier (default: 256, matches quality_1).")
++    p.add_argument("--eta",          type=float, default=0.2,
++                   help="Entropy-to-bandwidth scaling factor (default: 0.2).")
++    p.add_argument("--save-every",   type=int,   default=5,
++                   help="Save periodic checkpoint every N epochs (default: 5).")
++    return p.parse_args()
++
++
++def main():
++    args = parse_args()
++
++    snr_int = int(round(args.snr))
++    dst_dir  = os.path.join(_CKPT_BASE, f"PSNR_{snr_int}dB_without_z")
++    os.makedirs(dst_dir, exist_ok=True)
++
++    config.use_side_info = False
++    config.channel       = {"type": "awgn", "chan_param": args.snr}
++    config.train_lambda  = args.train_lambda
++    config.eta           = args.eta
++    config.batch_size    = args.batch_size
++    config.lr            = args.lr
++    config.aux_lr        = args.aux_lr
++    device               = "cuda" if torch.cuda.is_available() else "cpu"
++    config.device        = device
++    config.logger        = None
++
++    ckpt_in  = os.path.join(_SRC_DIR, f"ntscc_hyperprior_quality_{args.quality}_psnr.pth")
++    ckpt_out = os.path.join(dst_dir,  f"ntscc_hyperprior_quality_{args.quality}_psnr.pth")
++
++    net  = NTSCC_Hyperprior(config).to(device)
++    ckpt = torch.load(ckpt_in, map_location=device)
++    ckpt_f = {k: v for k, v in ckpt.items() if "attn_mask" not in k}
++    missing, _ = net.load_state_dict(ckpt_f, strict=False)
++    non_mask_missing = [k for k in missing if "attn_mask" not in k]
++    if non_mask_missing:
++        print(f"[WARNING] Unexpected missing keys: {non_mask_missing}")
++    print(f"Loaded  : {ckpt_in}")
++    print(f"Saving  : {ckpt_out}")
++
++    G_params   = [p for n, p in net.named_parameters() if not n.endswith(".quantiles")]
++    aux_params = [p for n, p in net.named_parameters() if n.endswith(".quantiles")]
++    optimizer_G   = optim.Adam(G_params,   lr=args.lr)
++    aux_optimizer = optim.Adam(aux_params, lr=args.aux_lr)
++    milestones = [int(args.epochs * 0.80), int(args.epochs * 0.90)]
++    scheduler  = optim.lr_scheduler.MultiStepLR(optimizer_G, milestones=milestones, gamma=0.1)
++
++    train_loader, _ = get_loader(config)
++    n_train = len(train_loader.dataset)
++
++    best_loss = float("inf")
++    print(f"\n=== Fine-tuning quality={args.quality} at SNR={args.snr}dB ===")
++    print(f"Data   : {config.train_data_dir}  ({n_train} images, batch={args.batch_size})")
++    print(f"Epochs : {args.epochs}, LR: {args.lr}, lambda: {args.train_lambda}, eta: {args.eta}")
++    print(f"LR milestones: {milestones}")
++    print("Press Ctrl+C to stop.\n")
++
++    try:
++        for epoch in range(1, args.epochs + 1):
++            net.train()
++            losses = AverageMeter()
++            psnrs  = AverageMeter()
++            t0     = time.time()
++
++            for batch_idx, x in enumerate(train_loader):
++                x = x.to(device)
++                optimizer_G.zero_grad()
++                aux_optimizer.zero_grad()
++
++                mse_ntc, bpp_y, bpp_z, mse_ntscc, cbr_y, _, _ = net(x)
++
++                ntc_loss = mse_ntc  + config.train_lambda * (bpp_y + bpp_z)
++                loss     = ntc_loss + mse_ntscc
++
++                loss.backward()
++                torch.nn.utils.clip_grad_norm_(net.parameters(), 0.5)
++                optimizer_G.step()
++
++                aux_loss = net.aux_loss()
++                aux_loss.backward()
++                aux_optimizer.step()
++
++                psnr = 10.0 * (torch.log(255.0 ** 2 / mse_ntscc) / math.log(10))
++                losses.update(loss.item())
++                psnrs.update(psnr.item())
++
++                if batch_idx % 20 == 0:
++                    print(f"  [{epoch}/{args.epochs}][{batch_idx:3d}/{len(train_loader)}] "
++                          f"loss={loss.item():.4f}  psnr_jscc={psnr.item():.2f}dB  cbr={float(cbr_y):.4f}")
++
++            scheduler.step()
++            elapsed  = time.time() - t0
++            avg_psnr = psnrs.avg
++            avg_loss = losses.avg
++            lr_now   = scheduler.get_last_lr()[0]
++            print(f"Epoch {epoch:4d}: avg_loss={avg_loss:.4f}  "
++                  f"avg_psnr={avg_psnr:.2f}dB  lr={lr_now:.2e}  ({elapsed:.0f}s)")
++
++            if avg_loss < best_loss:
++                best_loss = avg_loss
++                torch.save(net.state_dict(), ckpt_out)
++                print(f"  ★ Best saved → {ckpt_out}  (loss={best_loss:.4f}  PSNR={avg_psnr:.2f}dB)")
++
++            if epoch % args.save_every == 0:
++                ep_path = os.path.join(dst_dir,
++                    f"ntscc_hyperprior_quality_{args.quality}_psnr_ep{epoch:04d}.pth")
++                torch.save(net.state_dict(), ep_path)
++
++    except KeyboardInterrupt:
++        final_path = os.path.join(dst_dir,
++            f"ntscc_hyperprior_quality_{args.quality}_psnr_final.pth")
++        torch.save(net.state_dict(), final_path)
++        print(f"\nInterrupted. Best loss={best_loss:.4f}")
++        print(f"Final checkpoint → {final_path}")
++
++
++if __name__ == "__main__":
++    main()
+diff --git a/layer/jscc_encoder.py b/layer/jscc_encoder.py
+index 184e36d..db97723 100644
+--- a/layer/jscc_encoder.py
++++ b/layer/jscc_encoder.py
+@@ -103,6 +103,30 @@ class JSCCEncoder(nn.Module):
+         s_masked, mask = self.rate_adaption(x_BCHW, indexes)
+         return s_masked, mask, indexes
+ 
++    def forward_attn_rate(self, x, px, eta, attn_scores, attn_alpha):
++        """Attention-multiplied rate allocation."""
++        B, C, H, W = x.size()
++        hx = torch.clamp_min(-torch.log(px) / math.log(2), 0)
++        entropy_per_patch = torch.sum(hx, dim=1)
++
++        attn_mean = attn_scores.mean(dim=[1, 2], keepdim=True).clamp(min=1e-8)
++        attn_norm = attn_scores / attn_mean
++        attn_power = attn_norm.clamp(min=1e-6) ** attn_alpha
++        symbol_num = (entropy_per_patch * attn_power).flatten(0) * eta
++
++        x_BLC = x.flatten(2).permute(0, 2, 1)
++        px_BLC = px.flatten(2).permute(0, 2, 1)
++        x_BLC = x_BLC + self.refine(torch.cat([1 - px_BLC, x_BLC], dim=-1))
++        indexes = torch.searchsorted(self.rate_choice_tensor, symbol_num).clamp(0, self.rate_num - 1)
++        rate_token = torch.index_select(self.rate_token, 0, indexes).reshape(B, H * W, C)
++        x_BLC = x_BLC + rate_token
++        for layer in self.layers:
++            x_BLC = layer(x_BLC.contiguous())
++        x_BLC = self.norm(x_BLC)
++        x_BCHW = x_BLC.reshape(B, H, W, C).permute(0, 3, 1, 2)
++        s_masked, mask = self.rate_adaption(x_BCHW, indexes)
++        return s_masked, mask, indexes
++
+     def update_resolution(self, H, W):
+         self.input_resolution = (H, W)
+         for i_layer, layer in enumerate(self.layers):
+diff --git a/net/NTSCC_Hyperior.py b/net/NTSCC_Hyperior.py
+index f11045d..c17f87e 100644
+--- a/net/NTSCC_Hyperior.py
++++ b/net/NTSCC_Hyperior.py
+@@ -4,7 +4,10 @@ import math
+ import torch.nn as nn
+ from loss.distortion import Distortion
+ from compressai.entropy_models import EntropyBottleneck, GaussianConditional
+-from compressai.ops import ste_round
++try:
++    from compressai.ops import ste_round
++except ImportError:
++    from compressai.ops import quantize_ste as ste_round
+ from layer.layers import Mlp
+ from layer.analysis_transform import AnalysisTransform
+ from layer.synthesis_transform import SynthesisTransform
+@@ -111,43 +114,291 @@ class NTSCC_Hyperprior(NTC_Hyperprior):
+             self.W = W
+ 
+     def forward(self, input_image, **kwargs):
++        import math as _math
+         B, C, H, W = input_image.shape
+         num_pixels = H * W * 3
+         self.update_resolution(H, W)
+ 
+-        # NTC forward
+-        mse_loss_ntc, bpp_y, bpp_z, x_hat_ntc, y, y_likelihoods, scales_hat, means_hat = \
++        mse_loss_ntc, bpp_y, bpp_z, x_hat_ntc, y, _, _, _ = \
+             self.forward_NTC(input_image, require_probs=True)
+-        y_likelihoods = self.feature_probs_based_Gaussian(y, means_hat, scales_hat)
+ 
+-        # DJSCC forward
+-        s_masked, mask_BCHW, indexes = self.fe(y, y_likelihoods.detach(), eta=self.eta)
++        z = self.ha(y)
++        gaussian_params_tx = self.hs(z)
++        scales_hat_tx, means_hat_tx = gaussian_params_tx.chunk(2, 1)
++        y_likelihoods_tx = self.feature_probs_based_Gaussian(y, means_hat_tx, scales_hat_tx)
++
++        z_rx_flat, z_channel_usage = self.channel.forward(z.reshape(-1))
++        z_rx = z_rx_flat.reshape_as(z)
++
++        gaussian_params_rx = self.hs(z_rx)
++        scales_hat_rx, means_hat_rx = gaussian_params_rx.chunk(2, 1)
++
++        s_masked, mask_BCHW, indexes = self.fe(y, y_likelihoods_tx.detach(), eta=self.eta)
+ 
+-        # Pass through the channel.
+-        mask_BCHW = mask_BCHW.byte()
++        mask_BCHW = mask_BCHW.bool()
+         channel_input = torch.masked_select(s_masked, mask_BCHW)
+-        channel_output, channel_usage = self.channel.forward(channel_input)
++        channel_output, y_channel_usage = self.channel.forward(channel_input)
+         s_hat = torch.zeros_like(s_masked)
+         s_hat[mask_BCHW] = channel_output
+-        cbr_y = channel_usage / num_pixels
+ 
+-        # Another realization of channel.
+-        # avg_pwr = torch.sum(s_masked ** 2) / mask_BCHW.sum()
+-        # s_hat, _ = self.channel.forward(s_masked, avg_pwr)
+-        # s_hat = s_hat * mask_BCHW
+-        # cbr_y = mask_BCHW.sum() / (B * num_pixels * 2)
++        n_rate_choices = len(self.config.multiple_rate)
++        mask_info_bits = (H // 16) * (W // 16) * _math.log2(n_rate_choices)
++        snr_linear = 10 ** (self.channel.chan_param / 10)
++        capacity = _math.log2(1 + snr_linear)
++        mask_channel_usage = _math.ceil(mask_info_bits / capacity)
+ 
++        cbr_y = (y_channel_usage + z_channel_usage + mask_channel_usage) / num_pixels
+ 
+         y_hat = self.fd(s_hat, indexes)
+-        # hyperprior-aided decoder refinement (optional)
+         if self.config.use_side_info:
+-            y_combine = torch.cat([BCHW2BLN(y_hat), BCHW2BLN(means_hat), BCHW2BLN(scales_hat)], dim=-1)
+-            y_hat = BLN2BCHW(BCHW2BLN(y_hat) + self.hyprior_refinement(y_combine), H // 16, W // 16)
++            y_combine = torch.cat([BCHW2BLN(y_hat),
++                                   BCHW2BLN(means_hat_rx),
++                                   BCHW2BLN(scales_hat_rx)], dim=-1)
++            y_hat = BLN2BCHW(BCHW2BLN(y_hat) + self.hyprior_refinement(y_combine),
++                              H // 16, W // 16)
+ 
+         x_hat_ntscc = self.gs(y_hat).clip(0, 1)
+         mse_loss_ntscc = self.distortion(input_image, x_hat_ntscc)
+ 
+         return mse_loss_ntc, bpp_y, bpp_z, mse_loss_ntscc, cbr_y, x_hat_ntc, x_hat_ntscc
+ 
++    def forward_index_channel(self, input_image):
++        """Variant of forward() that removes the z transmission and sends the indexes over 4-QAM AWGN."""
++        import math as _math
++        B, C, H, W = input_image.shape
++        num_pixels = H * W * 3
++        self.update_resolution(H, W)
++
++        _, _, _, _, y, _, _, _ = self.forward_NTC(input_image, require_probs=True)
++        z = self.ha(y)
++        gaussian_params_tx = self.hs(z)
++        scales_hat_tx, means_hat_tx = gaussian_params_tx.chunk(2, 1)
++        y_likelihoods_tx = self.feature_probs_based_Gaussian(y, means_hat_tx, scales_hat_tx)
++
++        s_masked, mask_BCHW, indexes = self.fe(y, y_likelihoods_tx.detach(), eta=self.eta)
++
++        mask_BCHW = mask_BCHW.bool()
++        channel_input = torch.masked_select(s_masked, mask_BCHW)
++        channel_output, y_channel_usage = self.channel.forward(channel_input)
++
++        n_patches  = indexes.numel()
++        n_idx_bits = n_patches * 4
++
++        if getattr(self, 'idx_comm_system', None) is not None:
++            import numpy as _np
++            indexes_np = indexes.cpu().numpy().astype(_np.uint8)
++            bits_np    = ((indexes_np[:, None] >> _np.arange(3, -1, -1)) & 1).reshape(-1)
++            tx_bytes   = _np.packbits(bits_np).tobytes()
++
++            rx_bytes = self.idx_comm_system.transmit(tx_bytes)
++
++            rx_bits    = _np.unpackbits(_np.frombuffer(rx_bytes, dtype=_np.uint8))[:n_idx_bits]
++            rx_idx_np  = (rx_bits.reshape(-1, 4) * _np.array([8, 4, 2, 1])).sum(axis=1)
++            indexes_rx = torch.from_numpy(rx_idx_np.astype(_np.int64)).to(indexes.device)
++            indexes_rx = indexes_rx.clamp(0, len(self.config.multiple_rate) - 1)
++
++            K_i = self.idx_comm_system.K
++            N_i = self.idx_comm_system.N
++            idx_channel_symbols = _math.ceil(n_idx_bits / K_i) * N_i // 2
++        else:
++            bits = ((indexes.unsqueeze(-1) >>
++                     torch.arange(3, -1, -1, device=indexes.device)) & 1).float()
++            inv_sqrt2 = 1.0 / _math.sqrt(2.0)
++            sym_re = (1.0 - 2.0 * bits[:, 0::2]) * inv_sqrt2
++            sym_im = (1.0 - 2.0 * bits[:, 1::2]) * inv_sqrt2
++            channel_idx_in  = torch.stack([sym_re, sym_im], dim=2).reshape(-1)
++            channel_idx_out, _raw = self.channel.forward(channel_idx_in)
++            out_bits = channel_idx_out.reshape(n_patches, 4)
++            b3 = (out_bits[:, 0] <= 0).long()
++            b2 = (out_bits[:, 1] <= 0).long()
++            b1 = (out_bits[:, 2] <= 0).long()
++            b0 = (out_bits[:, 3] <= 0).long()
++            indexes_rx = ((b3 << 3) | (b2 << 2) | (b1 << 1) | b0).clamp(
++                0, len(self.config.multiple_rate) - 1)
++            idx_channel_symbols = int(_raw)
++
++        rate_choice_tensor = self.fe.rate_choice_tensor
++        max_rate = int(rate_choice_tensor.max().item())
++        mask_vals = torch.arange(max_rate, device=indexes_rx.device)
++        rate_constr = rate_choice_tensor[indexes_rx]
++        mask_flat = (mask_vals.unsqueeze(0) < rate_constr.unsqueeze(1)).bool()
++        mask_BCHW_rx = mask_flat.reshape(B, H // 16, W // 16, max_rate).permute(0, 3, 1, 2)
++
++        n_tx = channel_output.numel()
++        n_rx = int(mask_BCHW_rx.sum().item())
++        s_hat = torch.zeros_like(s_masked)
++        if n_rx <= n_tx:
++            s_hat[mask_BCHW_rx] = channel_output[:n_rx]
++        else:
++            padded = torch.zeros(n_rx, dtype=channel_output.dtype, device=channel_output.device)
++            padded[:n_tx] = channel_output
++            s_hat[mask_BCHW_rx] = padded
++
++        y_hat = self.fd(s_hat, indexes_rx)
++        x_hat = self.gs(y_hat).clip(0, 1)
++        mse = self.distortion(input_image, x_hat)
++
++        self._n_idx_err = int((indexes_rx.reshape(-1) != indexes.reshape(-1)).sum().item())
++        self._x_hat_ideal = None
++        if getattr(self, 'also_ideal_idx', False):
++            self._x_hat_ideal = self._rx_decode_with_indexes(indexes, channel_output, s_masked, B, H, W)
++
++        cbr = (y_channel_usage + idx_channel_symbols) / num_pixels
++        return mse, cbr, x_hat
++
++    def _interp_attn(self, attn_scores, B, H, W):
++        """DeiT rollout → NTSCC latent grid."""
++        import torch.nn.functional as F
++        device = next(self.parameters()).device
++        if isinstance(attn_scores, np.ndarray):
++            attn_scores = torch.from_numpy(attn_scores.astype(np.float32))
++        attn = attn_scores.to(device)
++        if attn.dim() == 1:
++            attn = attn.unsqueeze(0).expand(B, -1)
++        attn_2d = attn.view(B, 1, 14, 14).float()
++
++        Hf, Wf = H // 16, W // 16
++        if Hf == 16 and Wf == 16:
++            attn_latent = F.pad(attn_2d, (1, 1, 1, 1), mode='replicate')
++        else:
++            attn_latent = F.interpolate(attn_2d, size=(Hf, Wf),
++                                        mode='bilinear', align_corners=False)
++        return attn_latent.squeeze(1)
++
++    def _rx_decode_with_indexes(self, idx, channel_output, s_masked, B, H, W):
++        """Builds the mask from the given indexes, places channel_output, and decodes (same as the Rx step of forward)."""
++        rate_choice_tensor = self.fe.rate_choice_tensor
++        max_rate = int(rate_choice_tensor.max().item())
++        mask_vals = torch.arange(max_rate, device=idx.device)
++        mask_flat = (mask_vals.unsqueeze(0) < rate_choice_tensor[idx].unsqueeze(1)).bool()
++        mask_rx = mask_flat.reshape(B, H // 16, W // 16, max_rate).permute(0, 3, 1, 2)
++        n_tx, n_rx = channel_output.numel(), int(mask_rx.sum().item())
++        s_hat = torch.zeros_like(s_masked)
++        if n_rx <= n_tx:
++            s_hat[mask_rx] = channel_output[:n_rx]
++        else:
++            padded = torch.zeros(n_rx, dtype=channel_output.dtype, device=channel_output.device)
++            padded[:n_tx] = channel_output
++            s_hat[mask_rx] = padded
++        return self.gs(self.fd(s_hat, idx)).clip(0, 1)
++
++    def forward_attn_rate(self, input_image, attn_scores, attn_alpha=1.0):
++        """Classification-oriented forward with attention-guided rate allocation."""
++        import math as _math
++        B, C, H, W = input_image.shape
++        num_pixels = H * W * 3
++        self.update_resolution(H, W)
++
++        _, _, _, _, y, _, _, _ = self.forward_NTC(input_image, require_probs=True)
++        z = self.ha(y)
++        gaussian_params_tx = self.hs(z)
++        scales_hat_tx, means_hat_tx = gaussian_params_tx.chunk(2, 1)
++        y_likelihoods_tx = self.feature_probs_based_Gaussian(y, means_hat_tx, scales_hat_tx)
++
++        attn_latent = self._interp_attn(attn_scores, B, H, W)
++        s_masked, mask_BCHW, indexes = self.fe.forward_attn_rate(
++            y, y_likelihoods_tx.detach(), eta=self.eta,
++            attn_scores=attn_latent, attn_alpha=attn_alpha,
++        )
++
++        mask_BCHW = mask_BCHW.bool()
++        channel_input = torch.masked_select(s_masked, mask_BCHW)
++        channel_output, y_channel_usage = self.channel.forward(channel_input)
++
++        n_patches = indexes.numel()
++        n_idx_bits = n_patches * 4
++
++        if getattr(self, 'idx_comm_system', None) is not None:
++            import numpy as _np
++            indexes_np = indexes.cpu().numpy().astype(_np.uint8)
++            bits_np = ((indexes_np[:, None] >> _np.arange(3, -1, -1)) & 1).reshape(-1)
++            tx_bytes = _np.packbits(bits_np).tobytes()
++            rx_bytes = self.idx_comm_system.transmit(tx_bytes)
++            rx_bits = _np.unpackbits(_np.frombuffer(rx_bytes, dtype=_np.uint8))[:n_idx_bits]
++            rx_idx_np = (rx_bits.reshape(-1, 4) * _np.array([8, 4, 2, 1])).sum(axis=1)
++            indexes_rx = torch.from_numpy(rx_idx_np.astype(_np.int64)).to(indexes.device)
++            indexes_rx = indexes_rx.clamp(0, len(self.config.multiple_rate) - 1)
++            K_i = self.idx_comm_system.K
++            N_i = self.idx_comm_system.N
++            idx_channel_symbols = _math.ceil(n_idx_bits / K_i) * N_i // 2
++        else:
++            bits = ((indexes.unsqueeze(-1) >>
++                     torch.arange(3, -1, -1, device=indexes.device)) & 1).float()
++            inv_sqrt2 = 1.0 / _math.sqrt(2.0)
++            sym_re = (1.0 - 2.0 * bits[:, 0::2]) * inv_sqrt2
++            sym_im = (1.0 - 2.0 * bits[:, 1::2]) * inv_sqrt2
++            channel_idx_in = torch.stack([sym_re, sym_im], dim=2).reshape(-1)
++            channel_idx_out, _raw = self.channel.forward(channel_idx_in)
++            out_bits = channel_idx_out.reshape(n_patches, 4)
++            b3 = (out_bits[:, 0] <= 0).long()
++            b2 = (out_bits[:, 1] <= 0).long()
++            b1 = (out_bits[:, 2] <= 0).long()
++            b0 = (out_bits[:, 3] <= 0).long()
++            indexes_rx = ((b3 << 3) | (b2 << 2) | (b1 << 1) | b0).clamp(
++                0, len(self.config.multiple_rate) - 1)
++            idx_channel_symbols = int(_raw)
++
++        rate_choice_tensor = self.fe.rate_choice_tensor
++        max_rate = int(rate_choice_tensor.max().item())
++        mask_vals = torch.arange(max_rate, device=indexes_rx.device)
++        rate_constr = rate_choice_tensor[indexes_rx]
++        mask_flat = (mask_vals.unsqueeze(0) < rate_constr.unsqueeze(1)).bool()
++        mask_BCHW_rx = mask_flat.reshape(B, H // 16, W // 16, max_rate).permute(0, 3, 1, 2)
++
++        n_tx = channel_output.numel()
++        n_rx = int(mask_BCHW_rx.sum().item())
++        s_hat = torch.zeros_like(s_masked)
++        if n_rx <= n_tx:
++            s_hat[mask_BCHW_rx] = channel_output[:n_rx]
++        else:
++            padded = torch.zeros(n_rx, dtype=channel_output.dtype, device=channel_output.device)
++            padded[:n_tx] = channel_output
++            s_hat[mask_BCHW_rx] = padded
++
++        y_hat = self.fd(s_hat, indexes_rx)
++        x_hat = self.gs(y_hat).clip(0, 1)
++        mse = self.distortion(input_image, x_hat)
++
++        self._n_idx_err = int((indexes_rx.reshape(-1) != indexes.reshape(-1)).sum().item())
++        self._x_hat_ideal = None
++        if getattr(self, 'also_ideal_idx', False):
++            self._x_hat_ideal = self._rx_decode_with_indexes(indexes, channel_output, s_masked, B, H, W)
++
++        cbr = (y_channel_usage + idx_channel_symbols) / num_pixels
++        return mse, cbr, x_hat
++
++    @torch.no_grad()
++    def get_rate_maps(self, input_image, attn_scores, attn_alpha=1.0):
++        """Per-patch symbol allocation maps for both methods (no channel/decode)."""
++        import math as _math
++        B, _, H, W = input_image.shape
++        self.update_resolution(H, W)
++
++        _, _, _, _, y, _, _, _ = self.forward_NTC(input_image, require_probs=True)
++        z = self.ha(y)
++        gaussian_params_tx = self.hs(z)
++        scales_hat_tx, means_hat_tx = gaussian_params_tx.chunk(2, 1)
++        y_likelihoods_tx = self.feature_probs_based_Gaussian(y, means_hat_tx, scales_hat_tx)
++
++        _, _, indexes_entropy = self.fe(y, y_likelihoods_tx.detach(), eta=self.eta)
++        Hf, Wf = H // 16, W // 16
++
++        attn_latent = self._interp_attn(attn_scores, B, H, W)
++        _, _, indexes_attn = self.fe.forward_attn_rate(
++            y, y_likelihoods_tx.detach(), eta=self.eta,
++            attn_scores=attn_latent, attn_alpha=attn_alpha,
++        )
++
++        hx = torch.clamp_min(-torch.log(y_likelihoods_tx) / _math.log(2), 0)
++        entropy_map = hx.sum(dim=1)
++
++        return {
++            'indexes_entropy': indexes_entropy.reshape(B, Hf, Wf),
++            'indexes_attn':    indexes_attn.reshape(B, Hf, Wf),
++            'entropy_map':     entropy_map,
++            'attn_latent':     attn_latent,
++            'rate_choice':     self.fe.rate_choice,
++        }
++
+     def forward_NTC(self, input_image, **kwargs):
+         return super(NTSCC_Hyperprior, self).forward(input_image, **kwargs)
