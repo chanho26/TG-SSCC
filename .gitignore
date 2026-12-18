@@ -1,0 +1,12 @@
+__pycache__/
+*.pyc
+build/
+*.so
+*.c
+outputs/
+outputs_toy/
+data/sampled-imagenet/
+data/coco/
+data/DIV2K_train_HR/
+implementation/jscc/NTSCC/
+implementation/jscc/checkpoints/
